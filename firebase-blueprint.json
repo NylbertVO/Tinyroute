@@ -1,0 +1,476 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile document for an authenticated TinyRoute user, including administrative account status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 320,
+          "description": "User email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Display name shown in the workspace."
+        },
+        "photoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "Optional profile photo URL."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "disabled"],
+          "description": "Account status controlled strictly by authorized administrators."
+        },
+        "disabledAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when the account was disabled by an administrator."
+        },
+        "disabledBy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Optional UID of the administrator who disabled the account."
+        },
+        "disabledReason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional administrative moderation reason."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "ShortLink": {
+      "title": "ShortLink",
+      "description": "A user-owned shortened URL with optional custom alias, tags, active state, moderation flag, and click total.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Link document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Firebase Auth UID of the link owner."
+        },
+        "originalUrl": {
+          "type": "string",
+          "format": "uri",
+          "minLength": 10,
+          "maxLength": 2048,
+          "pattern": "^https?://.+",
+          "description": "Validated HTTP or HTTPS destination URL."
+        },
+        "shortCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{1,30}[a-zA-Z0-9]$",
+          "description": "Short code or custom alias preserving case."
+        },
+        "shortCodeLower": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$",
+          "description": "Lowercase short code matching the publicRoutes index ID."
+        },
+        "isCustomAlias": {
+          "type": "boolean",
+          "description": "Whether the short code was custom-chosen by the user."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether the short link actively redirects visitors."
+        },
+        "disabledByAdmin": {
+          "type": "boolean",
+          "description": "Optional flag set when an administrator disables a link for abuse or policy enforcement."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 custom category/tag strings assigned to this link."
+        },
+        "totalClicks": {
+          "type": "integer",
+          "description": "Total recorded public redirect clicks."
+        },
+        "lastClickId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Most recent click document ID written atomically during redirect."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the link was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the link was last modified."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "originalUrl",
+        "shortCode",
+        "shortCodeLower",
+        "isCustomAlias",
+        "isActive",
+        "tags",
+        "totalClicks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicRoute": {
+      "title": "PublicRoute",
+      "description": "Minimal non-PII public redirect lookup and global alias uniqueness record keyed by lowercase shortCode.",
+      "type": "object",
+      "properties": {
+        "shortCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{1,30}[a-zA-Z0-9]$",
+          "description": "Short code preserving display casing."
+        },
+        "shortCodeLower": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$",
+          "description": "Lowercase short code matching the document ID."
+        },
+        "originalUrl": {
+          "type": "string",
+          "format": "uri",
+          "minLength": 10,
+          "maxLength": 2048,
+          "pattern": "^https?://.+",
+          "description": "Destination HTTP/HTTPS URL."
+        },
+        "linkId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Reference to the owner's link document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "UID of the user who owns this short route."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether redirects are currently active."
+        },
+        "disabledByAdmin": {
+          "type": "boolean",
+          "description": "Optional administrative disable flag mirroring ShortLink."
+        },
+        "totalClicks": {
+          "type": "integer",
+          "description": "Mirrored total click count."
+        },
+        "lastClickId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Most recent click document ID written atomically during redirect."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of route creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last route modification."
+        }
+      },
+      "required": [
+        "shortCode",
+        "shortCodeLower",
+        "originalUrl",
+        "linkId",
+        "ownerId",
+        "isActive",
+        "totalClicks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClickEvent": {
+      "title": "ClickEvent",
+      "description": "Owner-private analytics event recorded during a real public redirect, including optional visitor IP restricted to link owners and audited admin abuse investigations.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Click document ID."
+        },
+        "linkId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Parent link document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "UID of the link owner."
+        },
+        "shortCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{1,30}[a-zA-Z0-9]$",
+          "description": "Short code preserving display casing."
+        },
+        "shortCodeLower": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$",
+          "description": "Lowercase short code that triggered this click."
+        },
+        "clickedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the redirect click."
+        },
+        "referrer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Sanitized referring hostname or Direct."
+        },
+        "device": {
+          "type": "string",
+          "enum": ["Desktop", "Mobile", "Tablet", "Bot", "Unknown"],
+          "description": "Device category derived from User-Agent."
+        },
+        "browser": {
+          "type": "string",
+          "enum": ["Chrome", "Safari", "Firefox", "Edge", "Other", "Unknown"],
+          "description": "Browser category derived from User-Agent."
+        },
+        "os": {
+          "type": "string",
+          "enum": ["Windows", "macOS", "iOS", "Android", "Linux", "Other", "Unknown"],
+          "description": "Operating system category derived from User-Agent."
+        },
+        "country": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "ISO country code or Unavailable when not supplied by hosting headers."
+        },
+        "visitorIp": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Optional sanitized visitor IP recorded for owner analytics and audited abuse investigations (never exposed publicly)."
+        }
+      },
+      "required": [
+        "id",
+        "linkId",
+        "ownerId",
+        "shortCode",
+        "shortCodeLower",
+        "clickedAt",
+        "referrer",
+        "device",
+        "browser",
+        "os",
+        "country"
+      ]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Immutable allowlist entry provisioned out-of-band in Firebase Console granting administrator privileges to a specific UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Authorized administrator Firebase Auth UID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Explicit administrator role identifier."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether administrator access is currently active."
+        }
+      },
+      "required": ["uid", "role", "active"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Append-only security and administrative activity log protected against modification or deletion.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Audit log document ID."
+        },
+        "adminUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "UID of the administrator who performed the action."
+        },
+        "adminEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 320,
+          "description": "Email address of the administrator."
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "USER_DISABLED",
+            "USER_ENABLED",
+            "USER_REMOVED",
+            "LINK_DISABLED",
+            "LINK_ENABLED",
+            "LINK_DELETED",
+            "SENSITIVE_VISITOR_RECORDS_ACCESSED"
+          ],
+          "description": "Audited administrative action type."
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["user", "link", "visitor_records", "system"],
+          "description": "Category of the target entity."
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Target user UID or link ID."
+        },
+        "targetLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 255,
+          "description": "Human-readable target summary such as email or /r/code."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional reason provided by the administrator."
+        },
+        "result": {
+          "type": "string",
+          "enum": ["success", "failure"],
+          "description": "Outcome of the administrative action."
+        },
+        "details": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Optional non-sensitive summary details."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the administrative event."
+        }
+      },
+      "required": [
+        "id",
+        "adminUid",
+        "adminEmail",
+        "action",
+        "targetType",
+        "targetId",
+        "result",
+        "timestamp"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles, accessible by the owner and explicitly authorized administrators."
+    },
+    "/users/{userId}/links/{linkId}": {
+      "schema": { "$ref": "#/entities/ShortLink" },
+      "description": "User-owned shortened URLs with tags, status, moderation state, and click counters."
+    },
+    "/users/{userId}/clicks/{clickId}": {
+      "schema": { "$ref": "#/entities/ClickEvent" },
+      "description": "User-scoped click analytics events written atomically during redirects and readable only by the link owner or explicitly audited administrators."
+    },
+    "/publicRoutes/{shortCodeLower}": {
+      "schema": { "$ref": "#/entities/PublicRoute" },
+      "description": "Public single-document redirect lookup and global alias uniqueness index (list queries restricted strictly to administrators)."
+    },
+    "/adminRoles/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Immutable client-unwritable administrator allowlist entries managed out-of-band in Firebase Console."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Append-only security and administrative activity logs readable and creatable only by authorized administrators."
+    }
+  }
+}

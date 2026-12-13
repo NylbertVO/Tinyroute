@@ -1,0 +1,6 @@
+{
+  "name": "TinyRoute",
+  "description": "Short links. Simple control. A modern, minimal URL shortener and local link manager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
