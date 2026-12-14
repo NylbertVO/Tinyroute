@@ -1258,7 +1258,7 @@ test('Admin visitor records redact expired IPs past VISITOR_IP_RETENTION_DAYS an
     assert.match(settingsBody.privacyPolicy.ownerAccess, /30 days/);
     assert.match(
       settingsBody.privacyPolicy.ownerAccess,
-      /Firestore TTL is not available on AI Studio Starter Tier/i,
+      /Firestore TTL.*AI Studio Starter Tier/i,
     );
   } finally {
     if (prevRetention === undefined) {
@@ -1787,6 +1787,171 @@ test('Real linksRoutes Firestore HTTP fetch maps upstream 401 to 401 and AbortSi
     await srv.close();
   }
 });
+
+test('Auth pre-flight rate limiting, admin session/mutation throttling, mandatory audit failure 500, and Admin Auth user deletion', async () => {
+  let failAuditWrite = false;
+  let failAuthDelete = false;
+  const deletedAuthUids: string[] = [];
+  const auditLogsWritten: Array<{ action: string; result: string; details?: string }> = [];
+
+  const app = createTinyRouteApp({
+    trustProxyHops: 0,
+    authIpLimiter: new SlidingWindowRateLimiter({ maxRequests: 10, windowMs: 60_000 }),
+    authLimiter: new SlidingWindowRateLimiter({ maxRequests: 2, windowMs: 60_000 }),
+    adminSessionLimiter: new SlidingWindowRateLimiter({ maxRequests: 2, windowMs: 60_000 }),
+    adminMutationLimiter: new SlidingWindowRateLimiter({ maxRequests: 5, windowMs: 60_000 }),
+    fetchPublicRoute: async () => null,
+    adminRouterOverrides: {
+      getAdminUidsRaw: () => 'admin_1',
+      firebaseAdminEnabled: true,
+      verifyToken: async () => ({
+        uid: 'admin_1',
+        email: 'admin@example.com',
+        emailVerified: true,
+      }),
+      checkAdminRole: async () => true,
+      checkAccountActive: async () => true,
+      deleteAuthUser: async (uid: string) => {
+        if (failAuthDelete) {
+          throw new Error('PERMISSION_DENIED: roles/firebaseauth.admin required');
+        }
+        deletedAuthUids.push(uid);
+        return { deleted: true, alreadyDeleted: false };
+      },
+      firestoreClient: {
+        listUsers: async () => [],
+        getUser: async (_tok, uid) => ({
+          uid,
+          email: `${uid}@example.com`,
+          displayName: 'Target User',
+          status: 'active',
+          disabledAt: null,
+          disabledBy: null,
+          disabledReason: null,
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        }),
+        listPublicRoutes: async () => [],
+        getPublicRoute: async () => null,
+        listLinkVisitorRecords: async () => [],
+        listPlatformClicksAnonymized: async () => [],
+        setUserStatus: async () => undefined,
+        setLinkModerationStatus: async () => undefined,
+        deleteLinkAsAdmin: async () => 0,
+        removeUserAccountData: async () => ({ deletedLinks: 2, deletedClicks: 4 }),
+        writeAuditLog: async (_tok, entry) => {
+          if (failAuditWrite) {
+            throw new Error('Firestore audit write unavailable');
+          }
+          auditLogsWritten.push({
+            action: entry.action,
+            result: entry.result,
+            details: entry.details,
+          });
+          return `aud_${auditLogsWritten.length}`;
+        },
+        listAuditLogs: async () => [],
+      },
+    },
+  });
+
+  const srv = await startTestServer(app);
+  try {
+    // 1. POST /api/auth/check-rate-limit enforces 429 + RateLimit headers
+    const a1 = await fetch(`${srv.baseUrl}/api/auth/check-rate-limit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'login', email: 'alice@example.com' }),
+    });
+    assert.equal(a1.status, 200);
+    assert.equal(a1.headers.get('ratelimit-limit'), '2');
+
+    const a2 = await fetch(`${srv.baseUrl}/api/auth/check-rate-limit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'login', email: 'alice@example.com' }),
+    });
+    assert.equal(a2.status, 200);
+
+    const a3 = await fetch(`${srv.baseUrl}/api/auth/check-rate-limit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'login', email: 'alice@example.com' }),
+    });
+    assert.equal(a3.status, 429);
+    assert.ok(Number(a3.headers.get('retry-after')) >= 1);
+
+    // 2. GET /api/admin/session enforces dedicated stricter session limiter
+    const s1 = await fetch(`${srv.baseUrl}/api/admin/session`, {
+      headers: { Authorization: 'Bearer tok.admin.ok' },
+    });
+    assert.equal(s1.status, 200);
+    const s2 = await fetch(`${srv.baseUrl}/api/admin/session`, {
+      headers: { Authorization: 'Bearer tok.admin.ok' },
+    });
+    assert.equal(s2.status, 200);
+    const s3 = await fetch(`${srv.baseUrl}/api/admin/session`, {
+      headers: { Authorization: 'Bearer tok.admin.ok' },
+    });
+    assert.equal(s3.status, 429);
+
+    // 3. DELETE /api/admin/users/:uid aborts cleanly if Admin Auth deletion fails (logs failure audit)
+    failAuthDelete = true;
+    const delFail = await fetch(`${srv.baseUrl}/api/admin/users/user_target_1`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok.admin.ok',
+      },
+      body: JSON.stringify({ confirmUid: 'user_target_1', reason: 'Abuse' }),
+    });
+    assert.equal(delFail.status, 503);
+    assert.equal(deletedAuthUids.length, 0);
+    assert.equal(auditLogsWritten.at(-1)?.result, 'failure');
+
+    // 4. DELETE /api/admin/users/:uid deletes Firebase Auth account + Firestore data + writes audit log
+    failAuthDelete = false;
+    const delOk = await fetch(`${srv.baseUrl}/api/admin/users/user_target_1`, {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer tok.admin.ok',
+      },
+      body: JSON.stringify({ confirmUid: 'user_target_1', reason: 'Abuse' }),
+    });
+    assert.equal(delOk.status, 200);
+    const delBody = (await delOk.json()) as {
+      ok: boolean;
+      authAccountDeleted: boolean;
+      auditLogId: string;
+    };
+    assert.equal(delBody.ok, true);
+    assert.equal(delBody.authAccountDeleted, true);
+    assert.ok(delBody.auditLogId);
+    assert.deepEqual(deletedAuthUids, ['user_target_1']);
+    assert.equal(auditLogsWritten.at(-1)?.result, 'success');
+
+    // 5. Mandatory audit logging never silently returns 200 when audit persistence fails
+    failAuditWrite = true;
+    const unauditedRes = await fetch(
+      `${srv.baseUrl}/api/admin/users/user_target_2/status`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer tok.admin.ok',
+        },
+        body: JSON.stringify({ status: 'disabled', reason: 'Spam' }),
+      },
+    );
+    assert.equal(unauditedRes.status, 500);
+    const unauditedBody = (await unauditedRes.json()) as { auditFailed?: boolean };
+    assert.equal(unauditedBody.auditFailed, true);
+  } finally {
+    await srv.close();
+  }
+});
+
 
 
 

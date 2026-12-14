@@ -314,9 +314,14 @@
         },
         "visitorIp": {
           "type": "string",
-          "minLength": 0,
+          "minLength": 2,
           "maxLength": 64,
-          "description": "Optional sanitized visitor IP recorded for owner analytics and audited abuse investigations (never exposed publicly)."
+          "description": "Optional sanitized visitor IP (IPv4/IPv6/CIDR-masked or Unavailable) recorded for owner analytics and audited abuse investigations (never exposed publicly)."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional future timestamp for automatic Firestore TTL expiration on Blaze plans."
         }
       },
       "required": [
@@ -454,15 +459,15 @@
     },
     "/users/{userId}/links/{linkId}": {
       "schema": { "$ref": "#/entities/ShortLink" },
-      "description": "User-owned shortened URLs with tags, status, moderation state, and click counters."
+      "description": "User-owned shortened URLs with tags, status, moderation state, and server-maintained click counters."
     },
     "/users/{userId}/clicks/{clickId}": {
       "schema": { "$ref": "#/entities/ClickEvent" },
-      "description": "User-scoped click analytics events written atomically during redirects and readable only by the link owner or explicitly audited administrators."
+      "description": "User-scoped click analytics events created exclusively by the trusted server via Firebase Admin SDK and readable only by the link owner or explicitly audited administrators."
     },
     "/publicRoutes/{shortCodeLower}": {
       "schema": { "$ref": "#/entities/PublicRoute" },
-      "description": "Public single-document redirect lookup and global alias uniqueness index (list queries restricted strictly to administrators)."
+      "description": "Server-resolved redirect lookup and global alias uniqueness index; direct client reads restricted to the route owner and administrators so ownerId, linkId, and click totals are never publicly exposed."
     },
     "/adminRoles/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminRole" },

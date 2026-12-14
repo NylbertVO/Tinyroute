@@ -275,3 +275,45 @@ test('QR code generation produces valid SVG markup for a short URL', async () =>
   const svg = await QRCode.toString(getFullShortUrl('mdn-api'), { type: 'svg' });
   assert.match(svg, /<svg[\s\S]*<\/svg>/);
 });
+
+test('validateDestinationUrl blocks mixed-script homographs, bidi overrides, obfuscated IPs, restricted ports, bad DNS labels, and encoded self-redirect loops', () => {
+  // Mixed-script IDN homograph (Latin + Cyrillic 'а' U+0430)
+  assert.equal(validateDestinationUrl('https://p\u0430ypal.com/login').valid, false);
+  // Pure single-script IDN remains allowed
+  assert.equal(validateDestinationUrl('https://münchen.de/info').valid, true);
+
+  // Unicode bidi override & zero-width spoofing characters
+  assert.equal(validateDestinationUrl('https://example.com/\u202Egpj.exe').valid, false);
+  assert.equal(validateDestinationUrl('https://ex\u200Bample.com/page').valid, false);
+
+  // Obfuscated public IPv4 (hex, decimal integer, octal, shorthand)
+  assert.equal(validateDestinationUrl('http://0x08080808/').valid, false);
+  assert.equal(validateDestinationUrl('http://134744072/').valid, false);
+  assert.equal(validateDestinationUrl('http://010.010.010.010/').valid, false);
+
+  // Dangerous non-HTTP service ports blocked; normal web ports allowed
+  assert.equal(validateDestinationUrl('http://example.com:25/').valid, false);
+  assert.equal(validateDestinationUrl('http://example.com:6379/').valid, false);
+  assert.equal(validateDestinationUrl('https://example.com:8443/app').valid, true);
+
+  // Invalid DNS labels (leading/trailing hyphen) and internal cluster hosts
+  assert.equal(validateDestinationUrl('https://-bad.example.com/').valid, false);
+  assert.equal(validateDestinationUrl('https://bad-.example.com/').valid, false);
+  assert.equal(validateDestinationUrl('https://api.default.svc.cluster.local/').valid, false);
+  assert.equal(validateDestinationUrl('http://metadata.aws.internal/').valid, false);
+
+  // Percent-encoded /%72/ self-redirect loop and explicit default-port host normalization
+  assert.equal(
+    validateDestinationUrl('https://tiny.example.com/%72/abc123', {
+      disallowedHost: 'tiny.example.com:443',
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateDestinationUrl('https://tiny.example.com:443/%52/abc123', {
+      disallowedHost: 'tiny.example.com',
+    }).valid,
+    false,
+  );
+});
+

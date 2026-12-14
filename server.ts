@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,10 +29,24 @@ import {
   type RedirectFirestoreBackend,
 } from './server/firestoreBackend.ts';
 import {
+  createAdminAuthDeletionHandler,
+  createAdminLinksOperations,
+  createAdminRedirectBackendFromRuntime,
+  initFirebaseAdminRuntime,
+  isFirebaseAdminEnabled,
+  isFirebaseAdminTtlEnabled,
+} from './server/firebaseAdmin.ts';
+import {
   ClickDeduplicator,
+  createUpstashRedisClientFromEnv,
+  RedisClickDeduplicator,
+  RedisSlidingWindowRateLimiter,
+  ResilientClickDedupStore,
+  ResilientRateLimitStore,
   SlidingWindowRateLimiter,
   type ClickDedupStore,
   type RateLimitStore,
+  type RedisCommandClient,
 } from './server/rateLimiter.ts';
 
 export type { PublicRouteRecord };
@@ -234,8 +249,14 @@ export interface TinyRouteAppOptions {
   visitorIpMode?: VisitorIpMode;
   visitorIpRetentionDays?: number;
   appUrl?: string;
+  enableFirebaseAdmin?: boolean;
+  redisClient?: RedisCommandClient | null;
   redirectLimiter?: RateLimitStore;
   adminLimiter?: RateLimitStore;
+  adminSessionLimiter?: RateLimitStore;
+  adminMutationLimiter?: RateLimitStore;
+  authLimiter?: RateLimitStore;
+  authIpLimiter?: RateLimitStore;
   policyLimiter?: RateLimitStore;
   clickDeduplicator?: ClickDedupStore;
   redirectBackend?: RedirectFirestoreBackend;
@@ -247,6 +268,29 @@ export interface TinyRouteAppOptions {
   ) => Promise<void>;
   linksRouterOverrides?: Partial<LinksRouterOptions>;
   adminRouterOverrides?: Partial<AdminRouterOptions>;
+}
+
+function buildRateLimitStore(
+  redisClient: RedisCommandClient | null,
+  config: {
+    label: string;
+    keyPrefix: string;
+    maxRequests: number;
+    windowMs: number;
+  },
+): RateLimitStore {
+  const local = new SlidingWindowRateLimiter({
+    maxRequests: config.maxRequests,
+    windowMs: config.windowMs,
+  });
+  if (!redisClient) return local;
+  const distributed = new RedisSlidingWindowRateLimiter({
+    client: redisClient,
+    keyPrefix: config.keyPrefix,
+    maxRequests: config.maxRequests,
+    windowMs: config.windowMs,
+  });
+  return new ResilientRateLimitStore(distributed, local, config.label);
 }
 
 export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
@@ -307,30 +351,125 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
     next();
   });
 
+  const redisClient: RedisCommandClient | null =
+    options.redisClient !== undefined
+      ? options.redisClient
+      : createUpstashRedisClientFromEnv(process.env);
+
   const redirectLimiter: RateLimitStore =
     options.redirectLimiter ??
-    new SlidingWindowRateLimiter({
+    buildRateLimitStore(redisClient, {
+      label: 'redirect',
+      keyPrefix: 'tinyroute:rl:redirect',
       maxRequests: 120,
       windowMs: 60 * 1000,
     });
 
   const adminLimiter: RateLimitStore =
     options.adminLimiter ??
-    new SlidingWindowRateLimiter({
+    buildRateLimitStore(redisClient, {
+      label: 'admin',
+      keyPrefix: 'tinyroute:rl:admin',
       maxRequests: 60,
       windowMs: 60 * 1000,
     });
 
+  const adminSessionLimiter: RateLimitStore =
+    options.adminSessionLimiter ??
+    buildRateLimitStore(redisClient, {
+      label: 'admin-session',
+      keyPrefix: 'tinyroute:rl:admin-session',
+      maxRequests: 20,
+      windowMs: 5 * 60 * 1000,
+    });
+
+  const adminMutationLimiter: RateLimitStore =
+    options.adminMutationLimiter ??
+    buildRateLimitStore(redisClient, {
+      label: 'admin-mutation',
+      keyPrefix: 'tinyroute:rl:admin-mutation',
+      maxRequests: 30,
+      windowMs: 5 * 60 * 1000,
+    });
+
+  const authIpLimiter: RateLimitStore =
+    options.authIpLimiter ??
+    buildRateLimitStore(redisClient, {
+      label: 'auth-ip',
+      keyPrefix: 'tinyroute:rl:auth-ip',
+      maxRequests: 25,
+      windowMs: 15 * 60 * 1000,
+    });
+
+  const authLimiter: RateLimitStore =
+    options.authLimiter ??
+    buildRateLimitStore(redisClient, {
+      label: 'auth-account',
+      keyPrefix: 'tinyroute:rl:auth-account',
+      maxRequests: 10,
+      windowMs: 15 * 60 * 1000,
+    });
+
+  const linksPerIpLimiter: RateLimitStore =
+    options.linksRouterOverrides?.perIpLimiter ??
+    buildRateLimitStore(redisClient, {
+      label: 'links-ip',
+      keyPrefix: 'tinyroute:rl:links-ip',
+      maxRequests: 40,
+      windowMs: 10 * 60 * 1000,
+    });
+
+  const linksPerUidLimiter: RateLimitStore =
+    options.linksRouterOverrides?.perUidLimiter ??
+    buildRateLimitStore(redisClient, {
+      label: 'links-uid',
+      keyPrefix: 'tinyroute:rl:links-uid',
+      maxRequests: 20,
+      windowMs: 10 * 60 * 1000,
+    });
+
+  const localDedup = new ClickDeduplicator({ ttlMs: 5000 });
   const clickDeduplicator: ClickDedupStore =
-    options.clickDeduplicator ?? new ClickDeduplicator({ ttlMs: 5000 });
+    options.clickDeduplicator ??
+    (redisClient
+      ? new ResilientClickDedupStore(
+          new RedisClickDeduplicator({
+            client: redisClient,
+            ttlMs: 5000,
+            hmacSecret:
+              process.env.CLICK_DEDUP_HMAC_SECRET?.trim() ||
+              crypto.randomBytes(32).toString('hex'),
+          }),
+          localDedup,
+        )
+      : localDedup);
+
+  const firebaseAdminActive =
+    options.enableFirebaseAdmin ?? isFirebaseAdminEnabled(process.env);
+  const retentionDays =
+    typeof options.visitorIpRetentionDays === 'number'
+      ? parseVisitorIpRetentionDays(String(options.visitorIpRetentionDays))
+      : parseVisitorIpRetentionDays(process.env.VISITOR_IP_RETENTION_DAYS);
+
+  const adminRuntime = firebaseAdminActive
+    ? initFirebaseAdminRuntime({
+        projectId: firebaseConfig.projectId,
+        firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+      })
+    : null;
 
   const redirectBackend: RedirectFirestoreBackend =
     options.redirectBackend ??
-    new StarterTierFirestoreBackend({
-      docRoot: FIRESTORE_DOC_ROOT,
-      apiBase: FIRESTORE_API_BASE,
-      apiKey: firebaseConfig.apiKey,
-    });
+    (adminRuntime
+      ? createAdminRedirectBackendFromRuntime(adminRuntime.db, {
+          enableTtl: isFirebaseAdminTtlEnabled(process.env),
+          retentionDays,
+        })
+      : new StarterTierFirestoreBackend({
+          docRoot: FIRESTORE_DOC_ROOT,
+          apiBase: FIRESTORE_API_BASE,
+          apiKey: firebaseConfig.apiKey,
+        }));
 
   const fetchRoute =
     options.fetchPublicRoute ??
@@ -346,7 +485,9 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
 
   const policyLimiter: RateLimitStore =
     options.policyLimiter ??
-    new SlidingWindowRateLimiter({
+    buildRateLimitStore(redisClient, {
+      label: 'policy',
+      keyPrefix: 'tinyroute:rl:policy',
       maxRequests: 120,
       windowMs: 60 * 1000,
     });
@@ -361,6 +502,8 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
       trustCloudflareHeader,
     });
     const rate = await policyLimiter.check(clientIp);
+    res.setHeader('RateLimit-Limit', String(rate.limit));
+    res.setHeader('RateLimit-Remaining', String(rate.remaining));
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSeconds));
       return res.status(429).json({
@@ -374,7 +517,52 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
     return res.json({ visitorIpRetentionDays });
   });
 
+  // Server-side rate limiting for login, signup, and password-reset flows
+  // Hashes any supplied email immediately so raw email addresses are never stored in memory/Redis
+  const authJsonParser = express.json({ limit: '4kb' });
+  app.post('/api/auth/check-rate-limit', authJsonParser, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const clientIp = parseVisitorIp(req.headers, req.ip, {
+      trustCloudflareHeader,
+    });
+    const ipRate = await authIpLimiter.check(clientIp);
+    if (!ipRate.allowed) {
+      res.setHeader('RateLimit-Limit', String(ipRate.limit));
+      res.setHeader('RateLimit-Remaining', '0');
+      res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
+      return res.status(429).json({
+        error: `Too many authentication attempts. Please wait ${ipRate.retryAfterSeconds}s and try again.`,
+      });
+    }
+
+    const rawAction = String(req.body?.action ?? 'login').trim().toLowerCase();
+    const action =
+      rawAction === 'signup' || rawAction === 'forgot' ? rawAction : 'login';
+    const rawEmail =
+      typeof req.body?.email === 'string'
+        ? req.body.email.trim().toLowerCase().slice(0, 320)
+        : '';
+    const emailHash = rawEmail
+      ? crypto.createHash('sha256').update(rawEmail).digest('base64url').slice(0, 24)
+      : 'anon';
+
+    const accountRate = await authLimiter.check(`${action}:${clientIp}:${emailHash}`);
+    res.setHeader('RateLimit-Limit', String(accountRate.limit));
+    res.setHeader('RateLimit-Remaining', String(accountRate.remaining));
+    if (!accountRate.allowed) {
+      res.setHeader('Retry-After', String(accountRate.retryAfterSeconds));
+      return res.status(429).json({
+        error: `Too many ${action === 'forgot' ? 'password reset' : action} attempts. Please wait ${accountRate.retryAfterSeconds}s and try again.`,
+      });
+    }
+
+    return res.json({ allowed: true });
+  });
+
   // Server-validated, rate-limited short link creation and editing API
+  const adminLinksOps = adminRuntime
+    ? createAdminLinksOperations(adminRuntime.db)
+    : {};
   app.use(
     '/api/links',
     createLinksRouter({
@@ -384,6 +572,9 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
       apiKey: firebaseConfig.apiKey,
       trustCloudflareHeader,
       appUrl: configuredAppUrl,
+      perIpLimiter: linksPerIpLimiter,
+      perUidLimiter: linksPerUidLimiter,
+      ...adminLinksOps,
       ...options.linksRouterOverrides,
     }),
   );
@@ -394,6 +585,8 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
       trustCloudflareHeader,
     });
     const rate = await adminLimiter.check(clientIp);
+    res.setHeader('RateLimit-Limit', String(rate.limit));
+    res.setHeader('RateLimit-Remaining', String(rate.remaining));
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSeconds));
       return res.status(429).json({
@@ -410,6 +603,13 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
       docRoot: FIRESTORE_DOC_ROOT,
       apiBase: FIRESTORE_API_BASE,
       apiKey: firebaseConfig.apiKey,
+      trustCloudflareHeader,
+      firebaseAdminEnabled: firebaseAdminActive,
+      sessionLimiter: adminSessionLimiter,
+      mutationLimiter: adminMutationLimiter,
+      ...(adminRuntime
+        ? { deleteAuthUser: createAdminAuthDeletionHandler(adminRuntime.auth) }
+        : {}),
       ...options.adminRouterOverrides,
     }),
   );
@@ -424,6 +624,8 @@ export function createTinyRouteApp(options: TinyRouteAppOptions = {}) {
       trustCloudflareHeader,
     });
     const rate = await redirectLimiter.check(clientIp);
+    res.setHeader('RateLimit-Limit', String(rate.limit));
+    res.setHeader('RateLimit-Remaining', String(rate.remaining));
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSeconds));
       return res

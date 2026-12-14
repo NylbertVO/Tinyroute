@@ -60,6 +60,18 @@ export interface AdminFirestoreConfig {
   fetchImpl?: typeof fetch;
 }
 
+export interface AuditLogInput {
+  adminUid: string;
+  adminEmail: string;
+  action: AuditAction;
+  targetType: AuditTargetType;
+  targetId: string;
+  targetLabel?: string;
+  reason?: string;
+  result: 'success' | 'failure';
+  details?: string;
+}
+
 export class AdminFirestoreError extends Error {
   readonly status: number;
   readonly firestoreStatus?: string;
@@ -546,7 +558,8 @@ export class AdminFirestoreClient {
     adminUid: string,
     status: AccountStatus,
     reason?: string,
-  ): Promise<void> {
+    auditEntry?: AuditLogInput,
+  ): Promise<string | undefined> {
     const userDocName = `${this.docRoot}/users/${targetUid}`;
     const safeReason = (reason ?? '').trim().slice(0, 300);
 
@@ -576,7 +589,7 @@ export class AdminFirestoreClient {
       fieldPaths.push('disabledAt');
     }
 
-    await this.commitWrites(idToken, [
+    const writes: unknown[] = [
       {
         update: {
           name: userDocName,
@@ -586,7 +599,17 @@ export class AdminFirestoreClient {
         updateTransforms,
         currentDocument: { exists: true },
       },
-    ]);
+    ];
+
+    let auditLogId: string | undefined;
+    if (auditEntry) {
+      const built = this.buildAuditLogWrite(auditEntry);
+      auditLogId = built.logId;
+      writes.push(built.write);
+    }
+
+    await this.commitWrites(idToken, writes);
+    return auditLogId;
   }
 
   async setLinkModerationStatus(
@@ -595,12 +618,13 @@ export class AdminFirestoreClient {
     linkId: string,
     shortCodeLower: string,
     isActive: boolean,
-  ): Promise<void> {
+    auditEntry?: AuditLogInput,
+  ): Promise<string | undefined> {
     const linkDocName = `${this.docRoot}/users/${ownerId}/links/${linkId}`;
     const routeDocName = `${this.docRoot}/publicRoutes/${shortCodeLower}`;
     const disabledByAdmin = !isActive;
 
-    await this.commitWrites(idToken, [
+    const writes: unknown[] = [
       {
         update: {
           name: linkDocName,
@@ -629,7 +653,17 @@ export class AdminFirestoreClient {
         ],
         currentDocument: { exists: true },
       },
-    ]);
+    ];
+
+    let auditLogId: string | undefined;
+    if (auditEntry) {
+      const built = this.buildAuditLogWrite(auditEntry);
+      auditLogId = built.logId;
+      writes.push(built.write);
+    }
+
+    await this.commitWrites(idToken, writes);
+    return auditLogId;
   }
 
   async deleteLinkAsAdmin(
@@ -637,6 +671,7 @@ export class AdminFirestoreClient {
     ownerId: string,
     linkId: string,
     shortCodeLower: string,
+    auditEntry?: AuditLogInput,
   ): Promise<number> {
     const clickDocs = await this.fetchAllCollectionDocs(
       `users/${encodeURIComponent(ownerId)}/clicks`,
@@ -647,17 +682,29 @@ export class AdminFirestoreClient {
       .filter((d) => strVal(d.fields?.linkId) === linkId && d.name)
       .map((d) => d.name!);
 
-    // Delete link + publicRoute + first batch of clicks atomically (<= 400 writes/commit)
-    const firstClickBatch = matchingClickNames.slice(0, 398);
+    // Delete link + publicRoute + optional atomic audit log + first batch of clicks (<= 400 writes/commit)
+    const firstClickLimit = auditEntry ? 397 : 398;
+    const firstClickBatch = matchingClickNames.slice(0, firstClickLimit);
     const initialWrites: unknown[] = [
       { delete: `${this.docRoot}/users/${ownerId}/links/${linkId}` },
       { delete: `${this.docRoot}/publicRoutes/${shortCodeLower}` },
       ...firstClickBatch.map((name) => ({ delete: name })),
     ];
+
+    if (auditEntry) {
+      const built = this.buildAuditLogWrite({
+        ...auditEntry,
+        details:
+          auditEntry.details ??
+          `Deleted link, public route, and ${matchingClickNames.length} click records.`,
+      });
+      initialWrites.push(built.write);
+    }
+
     await this.commitWrites(idToken, initialWrites);
 
     // Delete any remaining clicks in bounded chunks of 400
-    for (let i = 398; i < matchingClickNames.length; i += 400) {
+    for (let i = firstClickLimit; i < matchingClickNames.length; i += 400) {
       const chunk = matchingClickNames
         .slice(i, i + 400)
         .map((name) => ({ delete: name }));
@@ -670,7 +717,8 @@ export class AdminFirestoreClient {
   async removeUserAccountData(
     idToken: string,
     targetUid: string,
-  ): Promise<{ deletedLinks: number; deletedClicks: number }> {
+    auditEntry?: AuditLogInput,
+  ): Promise<{ deletedLinks: number; deletedClicks: number; auditLogId?: string }> {
     const linkDocs = await this.fetchAllCollectionDocs(
       `users/${encodeURIComponent(targetUid)}/links`,
       idToken,
@@ -682,44 +730,50 @@ export class AdminFirestoreClient {
       4,
     );
 
-    const deletes: { delete: string }[] = [];
+    const writes: unknown[] = [];
+    let auditLogId: string | undefined;
+
+    // Pair the audit log write into the VERY FIRST atomic commit batch so no user data
+    // can ever be deleted unless the immutable audit record succeeds atomically.
+    if (auditEntry) {
+      const built = this.buildAuditLogWrite({
+        ...auditEntry,
+        details:
+          auditEntry.details ??
+          `Removed Firestore profile, ${linkDocs.length} links, and ${clickDocs.length} click records.`,
+      });
+      auditLogId = built.logId;
+      writes.push(built.write);
+    }
+
     for (const l of linkDocs) {
-      if (l.name) deletes.push({ delete: l.name });
+      if (l.name) writes.push({ delete: l.name });
       const codeLower = strVal(l.fields?.shortCodeLower);
       if (codeLower) {
-        deletes.push({ delete: `${this.docRoot}/publicRoutes/${codeLower}` });
+        writes.push({ delete: `${this.docRoot}/publicRoutes/${codeLower}` });
       }
     }
     for (const c of clickDocs) {
-      if (c.name) deletes.push({ delete: c.name });
+      if (c.name) writes.push({ delete: c.name });
     }
-    deletes.push({ delete: `${this.docRoot}/users/${targetUid}` });
+    writes.push({ delete: `${this.docRoot}/users/${targetUid}` });
 
     // Commit in bounded chunks of 400 writes (Firestore limit is 500/commit)
-    for (let i = 0; i < deletes.length; i += 400) {
-      await this.commitWrites(idToken, deletes.slice(i, i + 400));
+    for (let i = 0; i < writes.length; i += 400) {
+      await this.commitWrites(idToken, writes.slice(i, i + 400));
     }
 
     return {
       deletedLinks: linkDocs.length,
       deletedClicks: clickDocs.length,
+      ...(auditLogId ? { auditLogId } : {}),
     };
   }
 
-  async writeAuditLog(
-    idToken: string,
-    input: {
-      adminUid: string;
-      adminEmail: string;
-      action: AuditAction;
-      targetType: AuditTargetType;
-      targetId: string;
-      targetLabel?: string;
-      reason?: string;
-      result: 'success' | 'failure';
-      details?: string;
-    },
-  ): Promise<string> {
+  private buildAuditLogWrite(input: AuditLogInput): {
+    logId: string;
+    write: Record<string, unknown>;
+  } {
     const logId = `aud_${crypto.randomBytes(10).toString('hex')}`;
     const docName = `${this.docRoot}/adminAuditLogs/${logId}`;
 
@@ -743,8 +797,9 @@ export class AdminFirestoreClient {
       fields.details = { stringValue: input.details.slice(0, 500) };
     }
 
-    await this.commitWrites(idToken, [
-      {
+    return {
+      logId,
+      write: {
         update: {
           name: docName,
           fields,
@@ -754,8 +809,15 @@ export class AdminFirestoreClient {
         ],
         currentDocument: { exists: false },
       },
-    ]);
+    };
+  }
 
+  async writeAuditLog(
+    idToken: string,
+    input: AuditLogInput,
+  ): Promise<string> {
+    const { logId, write } = this.buildAuditLogWrite(input);
+    await this.commitWrites(idToken, [write]);
     return logId;
   }
 

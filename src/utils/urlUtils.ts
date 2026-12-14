@@ -60,7 +60,7 @@ export function getFullShortUrl(shortCode: string): string {
 
 function parseCanonicalIpv4Octets(host: string): number[] | null {
   const parts = host.split('.');
-  if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p))) {
+  if (parts.length !== 4 || !parts.every((p) => /^(?:0|[1-9]\d{0,2})$/.test(p))) {
     return null;
   }
   const nums = parts.map(Number);
@@ -192,7 +192,15 @@ export function expandIpv6ToHextets(rawAddr: string): number[] | null {
   const missing = 8 - (left.length + right.length);
   if (missing < 1) return null;
 
-  return [...left, ...new Array<number>(missing).fill(0), ...right];
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
 }
 
 function hextetsToIpv4Octets(high: number, low: number): number[] {
@@ -283,6 +291,11 @@ const BLOCKED_EXACT_HOSTS = new Set([
   'metadata',
   'metadata.goog',
   'metadata.google.internal',
+  'metadata.aws.internal',
+  'metadata.azure.internal',
+  'instance-data',
+  'kubernetes.default',
+  'kubernetes.default.svc',
 ]);
 
 const BLOCKED_HOST_SUFFIXES = [
@@ -292,7 +305,72 @@ const BLOCKED_HOST_SUFFIXES = [
   '.localdomain',
   '.home.arpa',
   '.arpa',
+  '.svc.cluster.local',
+  '.cluster.local',
+  '.lan',
+  '.home',
+  '.intranet',
+  '.corp',
 ];
+
+// Non-HTTP infrastructure ports commonly targeted for SSRF / protocol smuggling
+const BLOCKED_DESTINATION_PORTS = new Set([
+  '22',
+  '23',
+  '25',
+  '110',
+  '143',
+  '445',
+  '3306',
+  '5432',
+  '6379',
+  '11211',
+  '27017',
+]);
+
+// Unicode bidi overrides, zero-width spoofing chars, and line/paragraph separators
+const SUSPICIOUS_UNICODE_REGEX =
+  /[\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/;
+
+function hasMixedScriptConfusableLabel(rawHost: string): boolean {
+  const labels = rawHost.replace(/\.+$/, '').split('.');
+  for (const label of labels) {
+    if (!label) continue;
+    const hasLatin = /[A-Za-z]/.test(label);
+    const hasCyrillic = /[\u0400-\u04FF]/.test(label);
+    const hasGreek = /[\u0370-\u03FF]/.test(label);
+    const scriptCount =
+      (hasLatin ? 1 : 0) + (hasCyrillic ? 1 : 0) + (hasGreek ? 1 : 0);
+    if (scriptCount > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractRawAuthorityHost(rawAuthority: string): string {
+  if (rawAuthority.startsWith('[')) {
+    const closeIdx = rawAuthority.indexOf(']');
+    return closeIdx === -1 ? rawAuthority : rawAuthority.slice(0, closeIdx + 1);
+  }
+  const colonIdx = rawAuthority.lastIndexOf(':');
+  if (colonIdx !== -1 && /^\d*$/.test(rawAuthority.slice(colonIdx + 1))) {
+    return rawAuthority.slice(0, colonIdx);
+  }
+  return rawAuthority;
+}
+
+function normalizeHostForLoopCheck(host: string): string {
+  return host.trim().toLowerCase().replace(/:(?:80|443)$/, '');
+}
+
+function decodePathnameSafely(pathname: string): string {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
 
 export function isBlockedDestinationHost(rawHostname: string): boolean {
   const unbracketed = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -320,7 +398,8 @@ export function isBlockedDestinationHost(rawHostname: string): boolean {
 /**
  * Validates that a user-entered destination URL is a valid public HTTP or HTTPS URL
  * with a properly formed hostname, no embedded credentials, no private/metadata hosts,
- * and within Firestore schema bounds. Safe for both client and server use.
+ * no obfuscated IPs or mixed-script homographs, and within Firestore schema bounds.
+ * Safe for both client and server use.
  */
 export function validateDestinationUrl(
   rawInput: string,
@@ -342,10 +421,15 @@ export function validateDestinationUrl(
     };
   }
 
-  if (/[\s\u0000-\u001F\u007F]/.test(trimmed)) {
+  if (
+    /\s/.test(trimmed) ||
+    hasControlCharacters(trimmed) ||
+    SUSPICIOUS_UNICODE_REGEX.test(trimmed)
+  ) {
     return {
       valid: false,
-      error: 'URLs cannot contain spaces or control characters. Check the address and try again.',
+      error:
+        'URLs cannot contain spaces, control characters, or hidden spoofing characters. Check the address and try again.',
     };
   }
 
@@ -375,7 +459,8 @@ export function validateDestinationUrl(
   if (!rawAuthority || rawAuthority.includes('\\')) {
     return {
       valid: false,
-      error: 'Enter a valid URL starting with https:// or http:// (for example, https://example.com/page).',
+      error:
+        'Enter a valid URL starting with https:// or http:// (for example, https://example.com/page).',
     };
   }
 
@@ -383,6 +468,37 @@ export function validateDestinationUrl(
     return {
       valid: false,
       error: 'URLs with embedded usernames or passwords are not permitted.',
+    };
+  }
+
+  const rawHost = extractRawAuthorityHost(rawAuthority);
+  if (!rawHost) {
+    return {
+      valid: false,
+      error: 'The URL must include a valid domain name.',
+    };
+  }
+
+  // Reject mixed-script confusable IDN homograph domains (e.g. Latin + Cyrillic in the same label)
+  if (hasMixedScriptConfusableLabel(rawHost)) {
+    return {
+      valid: false,
+      error:
+        'Suspicious mixed-script domain names are not permitted. Check the URL and try again.',
+    };
+  }
+
+  // Reject obfuscated non-canonical IPv4 encodings (hex, octal, integer, shorthand)
+  const rawHostNoTrailingDot = rawHost.toLowerCase().replace(/\.+$/, '');
+  if (
+    !rawHostNoTrailingDot.includes(':') &&
+    tryDecodeAnyIpv4(rawHostNoTrailingDot) !== null &&
+    parseCanonicalIpv4Octets(rawHostNoTrailingDot) === null
+  ) {
+    return {
+      valid: false,
+      error:
+        'Obfuscated IP addresses are not permitted. Enter a standard public domain name.',
     };
   }
 
@@ -411,6 +527,13 @@ export function validateDestinationUrl(
     };
   }
 
+  if (parsed.port && BLOCKED_DESTINATION_PORTS.has(parsed.port)) {
+    return {
+      valid: false,
+      error: 'Destination URLs targeting restricted network service ports are not permitted.',
+    };
+  }
+
   const normalizedUrl = parsed.toString();
   if (normalizedUrl.length > 2048) {
     return {
@@ -430,7 +553,8 @@ export function validateDestinationUrl(
   if (isBlockedDestinationHost(hostname)) {
     return {
       valid: false,
-      error: 'Local, private network, and internal metadata addresses cannot be shortened.',
+      error:
+        'Local, private network, and internal metadata addresses cannot be shortened.',
     };
   }
 
@@ -438,7 +562,8 @@ export function validateDestinationUrl(
   if (hostname.includes(':')) {
     return {
       valid: false,
-      error: 'Enter a complete public domain name (for example, https://example.com).',
+      error:
+        'Enter a complete public domain name (for example, https://example.com).',
     };
   }
 
@@ -448,50 +573,62 @@ export function validateDestinationUrl(
     !hostname.endsWith('.') &&
     !hostname.includes('..');
 
-  if (!hasValidDot) {
+  if (!hasValidDot || hostname.length > 253) {
     return {
       valid: false,
-      error: 'Enter a complete public domain name (for example, https://example.com).',
+      error:
+        'Enter a complete public domain name (for example, https://example.com).',
     };
   }
 
-  // If not a public dotted-quad IPv4 address, verify the TLD label is well-formed
+  // If not a public dotted-quad IPv4 address, verify every DNS label and the TLD are well-formed
   const isIpv4 = parseCanonicalIpv4Octets(hostname) !== null;
   if (!isIpv4) {
     const labels = hostname.split('.');
+    const validLabels = labels.every((label) =>
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label),
+    );
     const tld = labels[labels.length - 1] ?? '';
     const validTld =
       /^[a-z]{2,63}$/i.test(tld) || /^xn--[a-z0-9-]{1,59}$/i.test(tld);
-    if (!validTld) {
+    if (!validLabels || !validTld) {
       return {
         valid: false,
-        error: 'Enter a complete public domain name (for example, https://example.com).',
+        error:
+          'Enter a complete public domain name (for example, https://example.com).',
       };
     }
   }
 
-  // Prevent redirect loops back into this app's own /r/ endpoint
+  // Prevent redirect loops back into this app's own /r/ endpoint (including percent-encoded paths & default ports)
   const disallowed = new Set<string>();
   if (options?.disallowedHost) {
-    disallowed.add(options.disallowedHost.toLowerCase());
+    disallowed.add(normalizeHostForLoopCheck(options.disallowedHost));
   }
   if (options?.disallowedHosts) {
     for (const h of options.disallowedHosts) {
-      if (h) disallowed.add(h.toLowerCase());
+      if (h) disallowed.add(normalizeHostForLoopCheck(h));
     }
   }
-  if (disallowed.size === 0 && typeof window !== 'undefined' && window.location?.host) {
-    disallowed.add(window.location.host.toLowerCase());
+  if (
+    disallowed.size === 0 &&
+    typeof window !== 'undefined' &&
+    window.location?.host
+  ) {
+    disallowed.add(normalizeHostForLoopCheck(window.location.host));
   }
 
-  const normalizedPathname = parsed.pathname.replace(/^\/+/, '/').toLowerCase();
+  const normalizedPathname = decodePathnameSafely(parsed.pathname)
+    .replace(/^\/+/, '/')
+    .toLowerCase();
   if (
-    disallowed.has(parsed.host.toLowerCase()) &&
+    disallowed.has(normalizeHostForLoopCheck(parsed.host)) &&
     normalizedPathname.startsWith(SHORT_PATH_PREFIX)
   ) {
     return {
       valid: false,
-      error: 'You cannot shorten a TinyRoute redirect URL into another TinyRoute link.',
+      error:
+        'You cannot shorten a TinyRoute redirect URL into another TinyRoute link.',
     };
   }
 
@@ -503,12 +640,18 @@ export function validateDestinationUrl(
 
 /**
  * Defensive check for rendering untrusted/stored URLs in JSX anchor href attributes.
- * Permits only valid http:// or https:// URLs without control characters.
+ * Permits only valid http:// or https:// URLs without control or bidi spoofing characters.
  */
 export function isSafeHttpUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   const trimmed = rawUrl.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
+  if (
+    !trimmed ||
+    hasControlCharacters(trimmed) ||
+    SUSPICIOUS_UNICODE_REGEX.test(trimmed)
+  ) {
+    return false;
+  }
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';

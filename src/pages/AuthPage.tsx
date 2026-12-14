@@ -88,6 +88,26 @@ export function AuthPage({ mode }: AuthPageProps) {
 
     setSubmitting(true);
     try {
+      // Server-side rate-limit pre-flight check (fails open only on network error)
+      try {
+        const rateRes = await fetch('/api/auth/check-rate-limit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: mode, email: email.trim().toLowerCase() }),
+        });
+        if (rateRes.status === 429) {
+          const data = (await rateRes.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          setError(
+            data.error ?? 'Too many authentication attempts. Please wait and try again.',
+          );
+          return;
+        }
+      } catch {
+        // Proceed to Firebase Auth if pre-flight endpoint is temporarily unreachable
+      }
+
       if (mode === 'login') {
         const res = await signInWithEmail(email, password);
         if (!res.ok) setError(res.error ?? 'Sign-in failed.');

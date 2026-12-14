@@ -149,7 +149,9 @@ export function AdminUsersPage() {
         reason: removeReason.trim() || undefined,
       });
       showToast(
-        `Removed ${removeTarget.email} (${res.deletedLinks} links removed).`,
+        res.authAccountDeleted
+          ? `Removed ${removeTarget.email} (Auth account & ${res.deletedLinks} links deleted).`
+          : `Removed ${removeTarget.email} (${res.deletedLinks} links removed). ${res.authNote}`,
         'info',
       );
       setRemoveTarget(null);

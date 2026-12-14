@@ -14,12 +14,18 @@ import {
 import {
   AdminFirestoreClient,
   AdminFirestoreError,
+  type AuditLogInput,
   type RawPublicRouteDoc,
   type RawUserDoc,
 } from './adminFirestore.ts';
 import {
+  SlidingWindowRateLimiter,
+  type RateLimitStore,
+} from './rateLimiter.ts';
+import {
   computeAnalyticsSummary,
   computeRegistrationSeries,
+  parseVisitorIp,
   parseVisitorIpMode,
   parseVisitorIpRetentionDays,
   redactExpiredVisitorIp,
@@ -214,6 +220,13 @@ export interface AdminRouterOptions extends RequireAdminOverrides {
   docRoot: string;
   apiBase: string;
   apiKey?: string;
+  trustCloudflareHeader?: boolean;
+  firebaseAdminEnabled?: boolean;
+  sessionLimiter?: RateLimitStore;
+  mutationLimiter?: RateLimitStore;
+  deleteAuthUser?: (
+    uid: string,
+  ) => Promise<{ deleted: boolean; alreadyDeleted?: boolean }>;
   firestoreClient?: Pick<
     AdminFirestoreClient,
     | 'listUsers'
@@ -241,12 +254,27 @@ export function createAdminRouter(options: AdminRouterOptions) {
     next();
   });
 
+  const isRealFirestoreClient = !options.firestoreClient;
   const firestore =
     options.firestoreClient ??
     new AdminFirestoreClient({
       docRoot: options.docRoot,
       apiBase: options.apiBase,
       apiKey: options.apiKey,
+    });
+
+  const trustCloudflareHeader = options.trustCloudflareHeader ?? false;
+  const sessionLimiter: RateLimitStore =
+    options.sessionLimiter ??
+    new SlidingWindowRateLimiter({
+      maxRequests: 20,
+      windowMs: 5 * 60 * 1000,
+    });
+  const mutationLimiter: RateLimitStore =
+    options.mutationLimiter ??
+    new SlidingWindowRateLimiter({
+      maxRequests: 30,
+      windowMs: 5 * 60 * 1000,
     });
 
   const verifyTokenFn = options.verifyToken ?? verifyFirebaseIdToken;
@@ -257,11 +285,77 @@ export function createAdminRouter(options: AdminRouterOptions) {
     options.getAdminUidsRaw ?? (() => process.env.ADMIN_UIDS);
 
   /**
+   * Ensures a mandatory audit log entry is persisted with one transient retry.
+   * Throws an AuditPersistenceError if audit logging cannot be guaranteed so
+   * sensitive operations can never silently complete unaudited.
+   */
+  async function writeMandatoryAuditLog(
+    idToken: string,
+    entry: AuditLogInput,
+  ): Promise<string> {
+    try {
+      return await firestore.writeAuditLog(idToken, entry);
+    } catch (firstError) {
+      try {
+        return await firestore.writeAuditLog(idToken, entry);
+      } catch (retryError) {
+        console.error('[CRITICAL SECURITY AUDIT FAILURE]', {
+          action: entry.action,
+          targetType: entry.targetType,
+          targetId: entry.targetId,
+          adminUid: entry.adminUid,
+          firstError:
+            firstError instanceof Error ? firstError.message : String(firstError),
+          retryError:
+            retryError instanceof Error ? retryError.message : String(retryError),
+        });
+        const auditErr = new Error(
+          'Action completed, but mandatory security audit logging failed. Review server logs immediately.',
+        );
+        (auditErr as Error & { auditFailed?: boolean }).auditFailed = true;
+        throw auditErr;
+      }
+    }
+  }
+
+  async function tryWriteFailureAuditLog(
+    idToken: string,
+    entry: Omit<AuditLogInput, 'result'>,
+  ): Promise<void> {
+    try {
+      await firestore.writeAuditLog(idToken, {
+        ...entry,
+        result: 'failure',
+      });
+    } catch (auditErr) {
+      console.error('Secondary failure audit log write failed:', {
+        action: entry.action,
+        targetId: entry.targetId,
+        error: auditErr instanceof Error ? auditErr.message : String(auditErr),
+      });
+    }
+  }
+
+  /**
    * GET /api/admin/session
    * Verifies Firebase ID token and checks server-side ADMIN_UIDS + active account + Firestore /adminRoles/{uid}.
+   * Protected by a dedicated tighter rate limiter to deter token probing.
    * Never leaks allowlist configuration status, other admin UIDs, or platform data to non-admins.
    */
   router.get('/session', async (req, res) => {
+    const clientIp = parseVisitorIp(req.headers, req.ip, {
+      trustCloudflareHeader,
+    });
+    const sessionRate = await sessionLimiter.check(clientIp);
+    res.setHeader('RateLimit-Limit', String(sessionRate.limit));
+    res.setHeader('RateLimit-Remaining', String(sessionRate.remaining));
+    if (!sessionRate.allowed) {
+      res.setHeader('Retry-After', String(sessionRate.retryAfterSeconds));
+      return res.status(429).json({
+        error: `Too many session verification attempts. Please wait ${sessionRate.retryAfterSeconds}s and try again.`,
+      });
+    }
+
     const idToken = extractBearerToken(req.headers.authorization);
     if (!idToken) {
       return res.status(401).json({ error: 'Authentication required.' });
@@ -327,6 +421,27 @@ export function createAdminRouter(options: AdminRouterOptions) {
     },
   );
   router.use(requireAdmin);
+
+  // Tighter rate limiting on all mutating or sensitive POST/PATCH/DELETE admin operations
+  router.use(async (req: AdminRequest, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      return next();
+    }
+    const clientIp = parseVisitorIp(req.headers, req.ip, {
+      trustCloudflareHeader,
+    });
+    const adminUid = req.adminAuth?.uid ?? 'unknown';
+    const rate = await mutationLimiter.check(`${adminUid}:${clientIp}`);
+    res.setHeader('RateLimit-Limit', String(rate.limit));
+    res.setHeader('RateLimit-Remaining', String(rate.remaining));
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      return res.status(429).json({
+        error: `Too many administrative actions. Please wait ${rate.retryAfterSeconds}s and try again.`,
+      });
+    }
+    return next();
+  });
 
   /**
    * GET /api/admin/overview
@@ -487,15 +602,7 @@ export function createAdminRouter(options: AdminRouterOptions) {
         return res.status(404).json({ error: 'User account not found.' });
       }
 
-      await firestore.setUserStatus(
-        idToken,
-        targetUid,
-        adminUid,
-        nextStatus,
-        reason,
-      );
-
-      await firestore.writeAuditLog(idToken, {
+      const auditPayload: AuditLogInput = {
         adminUid,
         adminEmail,
         action,
@@ -508,29 +615,47 @@ export function createAdminRouter(options: AdminRouterOptions) {
           nextStatus === 'disabled'
             ? 'Account suspended via Firestore moderation controls.'
             : 'Account re-enabled via Firestore moderation controls.',
-      });
+      };
+
+      // Real AdminFirestoreClient commits status update + audit log atomically in one batch;
+      // custom/mock clients without atomic audit return fall back to mandatory retry-verified logging.
+      const atomicAuditLogId = await firestore.setUserStatus(
+        idToken,
+        targetUid,
+        adminUid,
+        nextStatus,
+        reason,
+        isRealFirestoreClient ? auditPayload : undefined,
+      );
+
+      const auditLogId =
+        typeof atomicAuditLogId === 'string' && atomicAuditLogId.length > 0
+          ? atomicAuditLogId
+          : await writeMandatoryAuditLog(idToken, auditPayload);
 
       return res.json({
         ok: true,
         uid: targetUid,
         status: nextStatus,
+        auditLogId,
       });
     } catch (error) {
-      try {
-        await firestore.writeAuditLog(idToken, {
-          adminUid,
-          adminEmail,
-          action,
-          targetType: 'user',
-          targetId: targetUid,
-          targetLabel: targetUid,
-          reason: reason || undefined,
-          result: 'failure',
-          details: 'Account status update failed.',
+      if ((error as Error & { auditFailed?: boolean })?.auditFailed) {
+        return res.status(500).json({
+          error: (error as Error).message,
+          auditFailed: true,
         });
-      } catch {
-        // Ignore secondary audit failure
       }
+      await tryWriteFailureAuditLog(idToken, {
+        adminUid,
+        adminEmail,
+        action,
+        targetType: 'user',
+        targetId: targetUid,
+        targetLabel: targetUid,
+        reason: reason || undefined,
+        details: 'Account status update failed.',
+      });
       return sendAdminFirestoreError(
         res,
         error,
@@ -542,7 +667,8 @@ export function createAdminRouter(options: AdminRouterOptions) {
 
   /**
    * DELETE /api/admin/users/:uid
-   * Removes user's Firestore profile, links, public routes, and click history.
+   * Removes user's Firebase Authentication account (when Admin Auth SDK is enabled)
+   * and Firestore profile, links, public routes, and click history with mandatory auditing.
    */
   router.delete('/users/:uid', async (req: AdminRequest, res) => {
     const targetUid = String(req.params.uid ?? '').trim();
@@ -570,34 +696,101 @@ export function createAdminRouter(options: AdminRouterOptions) {
         ? req.body.reason.trim().slice(0, 300)
         : '';
 
+    let targetLabel = targetUid;
     try {
       const targetUser = await firestore.getUser(idToken, targetUid);
       if (!targetUser) {
         return res.status(404).json({ error: 'User account not found.' });
       }
+      targetLabel = targetUser.email || targetUid;
 
-      const removed = await firestore.removeUserAccountData(idToken, targetUid);
+      // When Firebase Admin Auth is available, delete the Authentication identity FIRST
+      // so the user cannot sign in or recreate documents during Firestore cleanup.
+      let authAccountDeleted = false;
+      if (options.deleteAuthUser) {
+        try {
+          const authResult = await options.deleteAuthUser(targetUid);
+          authAccountDeleted = authResult.deleted;
+        } catch (authError) {
+          console.error('Admin Auth account deletion failed:', authError);
+          await tryWriteFailureAuditLog(idToken, {
+            adminUid,
+            adminEmail,
+            action: 'USER_REMOVED',
+            targetType: 'user',
+            targetId: targetUid,
+            targetLabel,
+            reason: reason || undefined,
+            details:
+              'Aborted user removal because Firebase Authentication account deletion failed.',
+          });
+          return res.status(503).json({
+            error:
+              'Unable to delete the user Firebase Authentication account. Firestore records were left intact; verify Admin Auth IAM permissions (roles/firebaseauth.admin) and retry.',
+          });
+        }
+      }
 
-      await firestore.writeAuditLog(idToken, {
+      const auditBase: AuditLogInput = {
         adminUid,
         adminEmail,
         action: 'USER_REMOVED',
         targetType: 'user',
         targetId: targetUid,
-        targetLabel: targetUser.email || targetUid,
+        targetLabel,
         reason: reason || undefined,
         result: 'success',
-        details: `Removed Firestore profile, ${removed.deletedLinks} links, and ${removed.deletedClicks} click records.`,
-      });
+      };
+
+      const removed = await firestore.removeUserAccountData(
+        idToken,
+        targetUid,
+        isRealFirestoreClient
+          ? {
+              ...auditBase,
+              details: authAccountDeleted
+                ? 'Removed Firebase Auth account and Firestore user data atomically.'
+                : undefined,
+            }
+          : undefined,
+      );
+
+      const auditLogId =
+        typeof removed.auditLogId === 'string' && removed.auditLogId.length > 0
+          ? removed.auditLogId
+          : await writeMandatoryAuditLog(idToken, {
+              ...auditBase,
+              details: `${authAccountDeleted ? 'Deleted Firebase Auth account and ' : 'Removed '}Firestore profile, ${removed.deletedLinks} links, and ${removed.deletedClicks} click records.`,
+            });
 
       return res.json({
         ok: true,
         uid: targetUid,
-        ...removed,
-        authNote:
-          'All Firestore profile data, links, and click records were removed. To also delete the Firebase Auth login identity, remove the user in Firebase Console -> Authentication.',
+        deletedLinks: removed.deletedLinks,
+        deletedClicks: removed.deletedClicks,
+        auditLogId,
+        authAccountDeleted,
+        authNote: authAccountDeleted
+          ? 'Removed Firebase Authentication login identity and all Firestore profile data, links, and click records.'
+          : 'All Firestore profile data, links, and click records were removed. Automatic Firebase Auth deletion requires FIREBASE_ADMIN_ENABLED=true on a user-owned GCP project with roles/firebaseauth.admin; otherwise delete the login identity in Firebase Console -> Authentication.',
       });
     } catch (error) {
+      if ((error as Error & { auditFailed?: boolean })?.auditFailed) {
+        return res.status(500).json({
+          error: (error as Error).message,
+          auditFailed: true,
+        });
+      }
+      await tryWriteFailureAuditLog(idToken, {
+        adminUid,
+        adminEmail,
+        action: 'USER_REMOVED',
+        targetType: 'user',
+        targetId: targetUid,
+        targetLabel,
+        reason: reason || undefined,
+        details: 'User account removal failed.',
+      });
       return sendAdminFirestoreError(
         res,
         error,
@@ -695,15 +888,7 @@ export function createAdminRouter(options: AdminRouterOptions) {
           });
         }
 
-        await firestore.setLinkModerationStatus(
-          idToken,
-          ownerId,
-          linkId,
-          shortCodeLower,
-          isActive,
-        );
-
-        await firestore.writeAuditLog(idToken, {
+        const auditPayload: AuditLogInput = {
           adminUid,
           adminEmail,
           action,
@@ -715,7 +900,21 @@ export function createAdminRouter(options: AdminRouterOptions) {
           details: isActive
             ? 'Link re-enabled by administrator.'
             : 'Link disabled by administrator for moderation.',
-        });
+        };
+
+        const atomicAuditLogId = await firestore.setLinkModerationStatus(
+          idToken,
+          ownerId,
+          linkId,
+          shortCodeLower,
+          isActive,
+          isRealFirestoreClient ? auditPayload : undefined,
+        );
+
+        const auditLogId =
+          typeof atomicAuditLogId === 'string' && atomicAuditLogId.length > 0
+            ? atomicAuditLogId
+            : await writeMandatoryAuditLog(idToken, auditPayload);
 
         return res.json({
           ok: true,
@@ -723,8 +922,25 @@ export function createAdminRouter(options: AdminRouterOptions) {
           shortCodeLower,
           isActive,
           disabledByAdmin: !isActive,
+          auditLogId,
         });
       } catch (error) {
+        if ((error as Error & { auditFailed?: boolean })?.auditFailed) {
+          return res.status(500).json({
+            error: (error as Error).message,
+            auditFailed: true,
+          });
+        }
+        await tryWriteFailureAuditLog(idToken, {
+          adminUid,
+          adminEmail,
+          action,
+          targetType: 'link',
+          targetId: linkId,
+          targetLabel: `/r/${shortCodeLower}`,
+          reason: reason || undefined,
+          details: 'Link moderation status update failed.',
+        });
         return sendAdminFirestoreError(
           res,
           error,
@@ -770,14 +986,7 @@ export function createAdminRouter(options: AdminRouterOptions) {
         });
       }
 
-      const removedClicks = await firestore.deleteLinkAsAdmin(
-        idToken,
-        ownerId,
-        linkId,
-        shortCodeLower,
-      );
-
-      await firestore.writeAuditLog(idToken, {
+      const auditBase: AuditLogInput = {
         adminUid,
         adminEmail,
         action: 'LINK_DELETED',
@@ -786,8 +995,22 @@ export function createAdminRouter(options: AdminRouterOptions) {
         targetLabel: `/r/${shortCodeLower}`,
         reason: reason || undefined,
         result: 'success',
-        details: `Deleted link, public route, and ${removedClicks} click records.`,
-      });
+      };
+
+      const removedClicks = await firestore.deleteLinkAsAdmin(
+        idToken,
+        ownerId,
+        linkId,
+        shortCodeLower,
+        isRealFirestoreClient ? auditBase : undefined,
+      );
+
+      if (!isRealFirestoreClient) {
+        await writeMandatoryAuditLog(idToken, {
+          ...auditBase,
+          details: `Deleted link, public route, and ${removedClicks} click records.`,
+        });
+      }
 
       return res.json({
         ok: true,
@@ -796,6 +1019,22 @@ export function createAdminRouter(options: AdminRouterOptions) {
         removedClicks,
       });
     } catch (error) {
+      if ((error as Error & { auditFailed?: boolean })?.auditFailed) {
+        return res.status(500).json({
+          error: (error as Error).message,
+          auditFailed: true,
+        });
+      }
+      await tryWriteFailureAuditLog(idToken, {
+        adminUid,
+        adminEmail,
+        action: 'LINK_DELETED',
+        targetType: 'link',
+        targetId: linkId,
+        targetLabel: `/r/${shortCodeLower}`,
+        reason: reason || undefined,
+        details: 'Administrative link deletion failed.',
+      });
       return sendAdminFirestoreError(
         res,
         error,
@@ -1016,21 +1255,28 @@ export function createAdminRouter(options: AdminRouterOptions) {
           ? 'Visitor IP recording is disabled (stored as Unavailable).'
           : 'Full sanitized visitor IP recording is active via VISITOR_IP_MODE=full.';
 
+    const ttlEnabled = process.env.ENABLE_FIRESTORE_TTL === 'true';
+    const ttlNote = ttlEnabled
+      ? 'Firestore TTL expiresAt stamping is active via ENABLE_FIRESTORE_TTL=true alongside read-time redaction.'
+      : 'Automatic Firestore TTL deletion is not enabled on AI Studio Starter Tier (enable ENABLE_FIRESTORE_TTL=true and a Firestore TTL policy on a user-owned GCP project); expired visitor IPs are redacted at read time in both link-owner views and admin inspections.';
+
     const payload: AdminSettingsInfo = {
       currentAdminUid: uid,
       currentAdminEmail: email,
       configuredAdminCount: allowlist.size,
       projectId: options.projectId,
       privacyPolicy: {
-        ownerAccess: `Link owners can view click analytics and visitor IP records strictly for their own links. ${ipModeDescription} Configured retention window: ${retentionDays} days (expired visitor IPs are redacted at read time in both link-owner views and admin inspections; automatic background deletion via Firestore TTL is not available on AI Studio Starter Tier because Firestore TTL requires Cloud Billing / Blaze plan, a configured TTL policy, and updated Firestore rules).`,
+        ownerAccess: `Link owners can view click analytics and visitor IP records strictly for their own links. ${ipModeDescription} Configured retention window: ${retentionDays} days. ${ttlNote}`,
         adminAccess:
           'Administrators cannot view visitor IP records by default; inspecting records for abuse investigation requires an explicit reason and writes an immutable audit log entry first.',
-        publicExposure:
-          'Public redirect routes (/publicRoutes) store only routing metadata and never contain visitor IPs or user emails.',
+        publicExposure: options.firebaseAdminEnabled
+          ? 'Public redirect lookups (/publicRoutes) are resolved exclusively by the server via Firebase Admin SDK; direct public reads are blocked in firestore.rules so ownerId, linkId, and click totals are never exposed publicly.'
+          : 'Public redirect routes (/publicRoutes) never contain visitor IPs or user emails. Enable FIREBASE_ADMIN_ENABLED=true on a user-owned GCP project and deploy the hardened firestore.rules to close direct public reads.',
         auditRetention:
-          'Audit logs in /adminAuditLogs are append-only and cannot be edited or deleted through client or API rules.',
-        authAccountDeletionNote:
-          'Removing a user in the Admin Panel deletes all Firestore profile data, links, public routes, and click history immediately. Deleting the underlying Firebase Auth login identity requires Firebase Console -> Authentication (or upgrading to a user-owned Cloud project with Firebase Admin Auth IAM).',
+          'Audit logs in /adminAuditLogs are append-only, committed atomically alongside sensitive admin mutations, and cannot be edited or deleted through client or API rules.',
+        authAccountDeletionNote: options.deleteAuthUser
+          ? 'Firebase Admin Auth is active: removing a user deletes both their Firebase Authentication login identity and all Firestore profile data, links, public routes, and click records.'
+          : 'Removing a user in the Admin Panel deletes all Firestore profile data, links, public routes, and click history immediately. Automatic Firebase Auth deletion activates when FIREBASE_ADMIN_ENABLED=true is configured on a user-owned GCP project with roles/firebaseauth.admin.',
       },
     };
 

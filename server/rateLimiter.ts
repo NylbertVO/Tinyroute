@@ -350,6 +350,153 @@ export class RedisClickDeduplicator implements ClickDedupStore {
   }
 }
 
+/**
+ * Zero-dependency Upstash Redis REST adapter implementing `RedisCommandClient`.
+ * Enables shared multi-instance rate limiting and click deduplication when
+ * `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are configured.
+ */
+export class UpstashRedisCommandClient implements RedisCommandClient {
+  private readonly baseUrl: string;
+  private readonly token: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: {
+    url: string;
+    token: string;
+    fetchImpl?: typeof fetch;
+  }) {
+    this.baseUrl = options.url.replace(/\/+$/, '');
+    this.token = options.token;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  }
+
+  private async runCommand(command: Array<string | number>): Promise<unknown> {
+    const res = await this.fetchImpl(this.baseUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(command.map((arg) => String(arg))),
+      signal: AbortSignal.timeout(3_000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`Upstash Redis HTTP ${res.status}`);
+    }
+
+    const body = (await res.json()) as { result?: unknown; error?: string };
+    if (body.error) {
+      throw new Error(`Upstash Redis error: ${body.error}`);
+    }
+    return body.result;
+  }
+
+  async eval(
+    script: string,
+    numKeys: number,
+    ...args: Array<string | number>
+  ): Promise<unknown> {
+    return this.runCommand(['EVAL', script, numKeys, ...args]);
+  }
+
+  async set(
+    key: string,
+    value: string,
+    mode: 'PX',
+    ttlMs: number,
+    condition: 'NX',
+  ): Promise<string | null> {
+    const result = await this.runCommand([
+      'SET',
+      key,
+      value,
+      mode,
+      ttlMs,
+      condition,
+    ]);
+    return typeof result === 'string' ? result : null;
+  }
+}
+
+export function createUpstashRedisClientFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): UpstashRedisCommandClient | null {
+  const rawUrl = env.UPSTASH_REDIS_REST_URL?.trim();
+  const token = env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!rawUrl || !token) return null;
+
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') {
+      console.error(
+        'Ignoring UPSTASH_REDIS_REST_URL: distributed Redis REST endpoint must use https://.',
+      );
+      return null;
+    }
+  } catch {
+    console.error('Ignoring invalid UPSTASH_REDIS_REST_URL configuration.');
+    return null;
+  }
+
+  return new UpstashRedisCommandClient({ url: rawUrl, token });
+}
+
+/**
+ * Wraps a distributed RateLimitStore with a bounded in-memory fallback so a
+ * transient Redis outage degrades safely to per-instance throttling rather than
+ * dropping legitimate redirects or API requests.
+ */
+export class ResilientRateLimitStore implements RateLimitStore {
+  private readonly primary: RateLimitStore;
+  private readonly fallback: RateLimitStore;
+  private readonly label: string;
+
+  constructor(
+    primary: RateLimitStore,
+    fallback: RateLimitStore,
+    label: string,
+  ) {
+    this.primary = primary;
+    this.fallback = fallback;
+    this.label = label;
+  }
+
+  async check(rawKey: string, nowMs?: number): Promise<RateLimitResult> {
+    try {
+      return await this.primary.check(rawKey, nowMs);
+    } catch (error) {
+      console.error(
+        `Distributed rate limiter "${this.label}" unavailable, using local fallback:`,
+        error instanceof Error ? error.message : String(error),
+      );
+      return this.fallback.check(rawKey, nowMs);
+    }
+  }
+}
+
+export class ResilientClickDedupStore implements ClickDedupStore {
+  private readonly primary: ClickDedupStore;
+  private readonly fallback: ClickDedupStore;
+
+  constructor(primary: ClickDedupStore, fallback: ClickDedupStore) {
+    this.primary = primary;
+    this.fallback = fallback;
+  }
+
+  async shouldRecordClick(input: ClickDedupInput): Promise<boolean> {
+    try {
+      return await this.primary.shouldRecordClick(input);
+    } catch (error) {
+      console.error(
+        'Distributed click deduplicator unavailable, using local fallback:',
+        error instanceof Error ? error.message : String(error),
+      );
+      return this.fallback.shouldRecordClick(input);
+    }
+  }
+}
+
 function headerToLowerString(value: string | string[] | undefined): string {
   if (!value) return '';
   return (Array.isArray(value) ? value.join(',') : value).toLowerCase();

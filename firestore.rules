@@ -1,5 +1,26 @@
 rules_version = '2';
 
+// =============================================================================
+// TINYROUTE HARDENED FIRESTORE SECURITY RULES
+// =============================================================================
+// Architecture & Deployment Note:
+// - All client/unauthenticated click creation is strictly DENIED (`allow create: if false`).
+// - All client/unauthenticated click counter increments are strictly DENIED
+//   (`incoming().totalClicks == existing().totalClicks`).
+// - Public `get` on `/publicRoutes/{shortCodeLower}` is CLOSED so anonymous and
+//   cross-user callers cannot read `ownerId`, internal `linkId`, `totalClicks`,
+//   or paused-link destinations. Express resolves `/r/:shortCode` and commits
+//   click analytics atomically via Firebase Admin SDK (`FIREBASE_ADMIN_ENABLED=true`).
+// - Every element of `tags` (indices 0..9) is individually validated.
+// - `visitorIp` is validated against IPv4/IPv6/CIDR or 'Unavailable'.
+// - `/adminRoles/{uid}` is immutable from clients; `/adminAuditLogs/{logId}` is append-only.
+//
+// IMPORTANT: Before deploying these rules to Cloud Firestore, ensure your
+// server runs on a user-owned GCP/Firebase project with Application Default
+// Credentials, `roles/datastore.user` granted to the runtime service account,
+// and `FIREBASE_ADMIN_ENABLED="true"` configured on the backend.
+// =============================================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -62,13 +83,39 @@ service cloud.firestore {
       return url is string
         && url.size() >= 10
         && url.size() <= 2048
-        && url.matches('^https?://[^/\\s@?#]+([/?#][^\\s]*)?$');
+        && url.matches('^https?://[^/\\s@?#\\\\]+([/?#][^\\s]*)?$');
+    }
+
+    function isValidTagValue(tag) {
+      return tag is string && tag.size() >= 1 && tag.size() <= 32;
+    }
+
+    // Validates EVERY element of a bounded tag list (up to 10 tags) without CEL loops
+    function isValidTagAt(tags, idx) {
+      return tags.size() <= idx || isValidTagValue(tags[idx]);
     }
 
     function isValidTags(tags) {
       return tags is list
         && tags.size() <= 10
-        && (tags.size() == 0 || (tags[0] is string && tags[0].size() >= 1 && tags[0].size() <= 32));
+        && isValidTagAt(tags, 0)
+        && isValidTagAt(tags, 1)
+        && isValidTagAt(tags, 2)
+        && isValidTagAt(tags, 3)
+        && isValidTagAt(tags, 4)
+        && isValidTagAt(tags, 5)
+        && isValidTagAt(tags, 6)
+        && isValidTagAt(tags, 7)
+        && isValidTagAt(tags, 8)
+        && isValidTagAt(tags, 9);
+    }
+
+    // Accepts sanitized IPv4/IPv6, CIDR-masked IP (e.g. 203.0.113.0/24 or 2001:db8:85a3::/48), or 'Unavailable'
+    function isValidVisitorIp(ip) {
+      return ip is string
+        && ip.size() >= 2
+        && ip.size() <= 64
+        && (ip == 'Unavailable' || ip.matches('^[0-9a-fA-F:./]{2,64}$'));
     }
 
     function incoming() {
@@ -168,7 +215,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'linkId', 'ownerId', 'shortCode', 'shortCodeLower', 'clickedAt',
-          'referrer', 'device', 'browser', 'os', 'country', 'visitorIp'
+          'referrer', 'device', 'browser', 'os', 'country', 'visitorIp', 'expiresAt'
         ])
         && isValidId(data.id)
         && data.id == clickId
@@ -188,7 +235,8 @@ service cloud.firestore {
         && data.country is string
         && data.country.size() >= 1
         && data.country.size() <= 64
-        && (!('visitorIp' in data) || (data.visitorIp is string && data.visitorIp.size() <= 64));
+        && (!('visitorIp' in data) || isValidVisitorIp(data.visitorIp))
+        && (!('expiresAt' in data) || (data.expiresAt is timestamp && data.expiresAt > data.clickedAt));
     }
 
     function isValidAuditLog(data, logId) {
@@ -293,6 +341,7 @@ service cloud.firestore {
         && userId != request.auth.uid;
 
       // User-owned Short Links
+      // Click counter increments are executed exclusively by the trusted server via Firebase Admin SDK.
       match /links/{linkId} {
         allow get: if isValidId(userId) && isValidId(linkId) && (isOwner(userId) || isAdmin());
         allow list: if isValidId(userId)
@@ -319,12 +368,12 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && incoming().totalClicks == existing().totalClicks
           && (
             // Action 1: Active verified owner edits URL, tags, active state (unless admin-disabled), or alias
             (
               isVerifiedOwner(userId)
               && isAccountActive(userId)
-              && incoming().totalClicks == existing().totalClicks
               && (!('disabledByAdmin' in existing()) || existing().disabledByAdmin == false || incoming().isActive == false)
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'originalUrl', 'shortCode', 'shortCodeLower', 'isCustomAlias',
@@ -336,18 +385,7 @@ service cloud.firestore {
             // Action 2: Authorized administrator enables or disables a link for moderation
             (
               isAdmin()
-              && incoming().totalClicks == existing().totalClicks
               && incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'disabledByAdmin', 'updatedAt'])
-            )
-            ||
-            // Action 3: Atomic public redirect click increment paired with a ClickEvent creation
-            (
-              existing().isActive == true
-              && incoming().totalClicks == existing().totalClicks + 1
-              && 'lastClickId' in incoming()
-              && isValidId(incoming().lastClickId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['totalClicks', 'lastClickId', 'updatedAt'])
-              && existsAfter(/databases/$(database)/documents/users/$(userId)/clicks/$(incoming().lastClickId))
             )
           );
 
@@ -357,6 +395,7 @@ service cloud.firestore {
       }
 
       // User-scoped Click Analytics Events (includes owner-private visitorIp)
+      // All click creation is performed exclusively by the trusted server via Firebase Admin SDK.
       match /clicks/{clickId} {
         allow get: if isValidId(userId)
           && isValidId(clickId)
@@ -367,24 +406,23 @@ service cloud.firestore {
             || isAdmin()
           );
 
-        allow create: if isValidId(userId)
-          && isValidId(clickId)
-          && isValidClickEvent(incoming(), userId, clickId)
-          && incoming().clickedAt == request.time
-          && get(/databases/$(database)/documents/publicRoutes/$(incoming().shortCodeLower)).data.isActive == true
-          && get(/databases/$(database)/documents/publicRoutes/$(incoming().shortCodeLower)).data.ownerId == userId
-          && get(/databases/$(database)/documents/publicRoutes/$(incoming().shortCodeLower)).data.linkId == incoming().linkId;
-
+        // Strictly deny client/unauthenticated click forgery
+        allow create: if false;
         allow update: if false;
+
         allow delete: if isValidId(userId)
           && isValidId(clickId)
           && ((isVerifiedOwner(userId) && isAccountActive(userId)) || isAdmin());
       }
     }
 
-    // Public Redirect Lookup & Global Alias Uniqueness Index (no visitor IP stored here)
+    // Redirect Lookup & Global Alias Uniqueness Index (no visitor IP or email stored here)
+    // Public `get` is strictly CLOSED so anonymous and cross-user callers cannot read
+    // ownerId, internal linkId, click statistics, or paused destination URLs.
+    // Express resolves /r/:shortCode server-side via Firebase Admin SDK and returns only a 302 Location.
     match /publicRoutes/{shortCodeLower} {
-      allow get: if isValidShortCodeLower(shortCodeLower);
+      allow get: if isValidShortCodeLower(shortCodeLower)
+        && (isAdmin() || (isSignedIn() && resource.data.ownerId == request.auth.uid));
       allow list: if isAdmin();
 
       allow create: if isValidShortCodeLower(shortCodeLower)
@@ -405,12 +443,12 @@ service cloud.firestore {
         && incoming().shortCodeLower == existing().shortCodeLower
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && incoming().totalClicks == existing().totalClicks
         && (
           // Action 1: Active verified owner updates destination URL, casing, or active state
           (
             isVerifiedOwner(existing().ownerId)
             && isAccountActive(existing().ownerId)
-            && incoming().totalClicks == existing().totalClicks
             && (!('disabledByAdmin' in existing()) || existing().disabledByAdmin == false || incoming().isActive == false)
             && incoming().diff(existing()).affectedKeys().hasOnly(['originalUrl', 'shortCode', 'isActive', 'updatedAt'])
           )
@@ -418,18 +456,7 @@ service cloud.firestore {
           // Action 2: Authorized administrator enables or disables a route for moderation
           (
             isAdmin()
-            && incoming().totalClicks == existing().totalClicks
             && incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'disabledByAdmin', 'updatedAt'])
-          )
-          ||
-          // Action 3: Atomic public redirect click increment paired with a ClickEvent creation
-          (
-            existing().isActive == true
-            && incoming().totalClicks == existing().totalClicks + 1
-            && 'lastClickId' in incoming()
-            && isValidId(incoming().lastClickId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['totalClicks', 'lastClickId', 'updatedAt'])
-            && existsAfter(/databases/$(database)/documents/users/$(existing().ownerId)/clicks/$(incoming().lastClickId))
           )
         );
 

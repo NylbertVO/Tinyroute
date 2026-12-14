@@ -243,7 +243,7 @@ export function maskVisitorIp(
     } else {
       const missing = 8 - (left.length + right.length);
       if (missing < 1) return 'Unavailable';
-      hextets = [...left, ...new Array<string>(missing).fill('0'), ...right];
+      hextets = [...left, ...Array.from({ length: missing }, () => '0'), ...right];
     }
 
     const prefix = hextets

@@ -86,7 +86,7 @@ test('verifyFirebaseIdToken accepts valid RS256 Firebase ID token and rejects ta
   assert.equal(verified.emailVerified, true);
 
   // Tampered payload fails signature verification
-  const [h, p, s] = validToken.split('.');
+  const [h, _p, s] = validToken.split('.');
   const tamperedPayload = b64url(
     JSON.stringify({
       aud: projectId,

@@ -251,6 +251,7 @@ export function createFirebaseAdminRedirectBackend(deps: {
   db: AdminSdkFirestoreLike;
   serverTimestamp: () => unknown;
   incrementOne: () => unknown;
+  computeExpiresAt?: () => unknown;
 }): RedirectFirestoreBackend {
   return {
     mode: 'firebase-admin-sdk',
@@ -295,7 +296,7 @@ export function createFirebaseAdminRedirectBackend(deps: {
       );
       const routeRef = deps.db.doc(`publicRoutes/${route.shortCodeLower}`);
 
-      batch.create(clickRef, {
+      const clickPayload: Record<string, unknown> = {
         id: clickId,
         linkId: route.linkId,
         ownerId: route.ownerId,
@@ -308,7 +309,12 @@ export function createFirebaseAdminRedirectBackend(deps: {
         os: metadata.ua.os,
         country: metadata.country,
         visitorIp: metadata.visitorIp,
-      });
+      };
+      if (deps.computeExpiresAt) {
+        clickPayload.expiresAt = deps.computeExpiresAt();
+      }
+
+      batch.create(clickRef, clickPayload);
 
       batch.update(linkRef, {
         totalClicks: deps.incrementOne(),

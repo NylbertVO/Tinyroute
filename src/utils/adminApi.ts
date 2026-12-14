@@ -171,6 +171,7 @@ export const adminApi = {
     uid: string;
     deletedLinks: number;
     deletedClicks: number;
+    authAccountDeleted?: boolean;
     authNote: string;
   }> {
     return adminFetch(`/users/${encodeURIComponent(uid)}`, {

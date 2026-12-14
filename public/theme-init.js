@@ -6,7 +6,7 @@
       window.matchMedia('(prefers-color-scheme: dark)').matches;
     var isDark = pref === 'dark' || (pref === 'system' && prefersDark);
     document.documentElement.classList.toggle('dark', isDark);
-  } catch (e) {
+  } catch {
     // Ignore storage access errors
   }
 })();

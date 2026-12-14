@@ -4,7 +4,10 @@ import {
   ClickDeduplicator,
   RedisClickDeduplicator,
   RedisSlidingWindowRateLimiter,
+  ResilientRateLimitStore,
   SlidingWindowRateLimiter,
+  UpstashRedisCommandClient,
+  createUpstashRedisClientFromEnv,
   isPrefetchRequest,
   normalizeRateLimitKey,
 } from './rateLimiter.ts';
@@ -212,3 +215,61 @@ test('parseTrustProxyHops defaults safely when missing and fails closed to 0 on 
   assert.equal(parseTrustProxyHops('1.5'), 0);
   assert.equal(parseTrustProxyHops('true'), 0);
 });
+
+test('UpstashRedisCommandClient issues authenticated REST commands and createUpstashRedisClientFromEnv requires HTTPS', async () => {
+  assert.equal(createUpstashRedisClientFromEnv({}), null);
+  assert.equal(
+    createUpstashRedisClientFromEnv({
+      UPSTASH_REDIS_REST_URL: 'http://insecure.upstash.io',
+      UPSTASH_REDIS_REST_TOKEN: 'tok',
+    }),
+    null,
+  );
+  assert.ok(
+    createUpstashRedisClientFromEnv({
+      UPSTASH_REDIS_REST_URL: 'https://redis.upstash.io',
+      UPSTASH_REDIS_REST_TOKEN: 'tok',
+    }),
+  );
+
+  const calls: Array<{ url: string; auth: string | null; body: string }> = [];
+  const client = new UpstashRedisCommandClient({
+    url: 'https://redis.upstash.io/',
+    token: 'secret-token',
+    fetchImpl: async (input, init) => {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url: String(input),
+        auth: headers.get('authorization'),
+        body: String(init?.body ?? ''),
+      });
+      return new Response(JSON.stringify({ result: 'OK' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+
+  const setResult = await client.set('k:1', '1', 'PX', 5000, 'NX');
+  assert.equal(setResult, 'OK');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://redis.upstash.io');
+  assert.equal(calls[0].auth, 'Bearer secret-token');
+  assert.deepEqual(JSON.parse(calls[0].body), ['SET', 'k:1', '1', 'PX', '5000', 'NX']);
+});
+
+test('ResilientRateLimitStore falls back cleanly to local sliding window when Redis fails', async () => {
+  const failingPrimary = {
+    async check() {
+      throw new Error('Redis connection timed out');
+    },
+  };
+  const fallback = new SlidingWindowRateLimiter({ maxRequests: 1, windowMs: 60_000 });
+  const store = new ResilientRateLimitStore(failingPrimary, fallback, 'test');
+
+  const first = await store.check('203.0.113.5', 1000);
+  assert.equal(first.allowed, true);
+  const second = await store.check('203.0.113.5', 1001);
+  assert.equal(second.allowed, false);
+});
+

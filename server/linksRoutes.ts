@@ -477,6 +477,8 @@ export function createLinksRouter(options: LinksRouterOptions) {
     });
 
     const ipRate = await perIpLimiter.check(clientIp);
+    res.setHeader('RateLimit-Limit', String(ipRate.limit));
+    res.setHeader('RateLimit-Remaining', String(ipRate.remaining));
     if (!ipRate.allowed) {
       res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
       return res.status(429).json({
@@ -533,6 +535,8 @@ export function createLinksRouter(options: LinksRouterOptions) {
     }
 
     const uidRate = await perUidLimiter.check(decoded.uid);
+    res.setHeader('RateLimit-Limit', String(uidRate.limit));
+    res.setHeader('RateLimit-Remaining', String(uidRate.remaining));
     if (!uidRate.allowed) {
       res.setHeader('Retry-After', String(uidRate.retryAfterSeconds));
       return res.status(429).json({
@@ -645,6 +649,8 @@ export function createLinksRouter(options: LinksRouterOptions) {
     });
 
     const ipRate = await perIpLimiter.check(clientIp);
+    res.setHeader('RateLimit-Limit', String(ipRate.limit));
+    res.setHeader('RateLimit-Remaining', String(ipRate.remaining));
     if (!ipRate.allowed) {
       res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
       return res.status(429).json({
@@ -701,6 +707,8 @@ export function createLinksRouter(options: LinksRouterOptions) {
     }
 
     const uidRate = await perUidLimiter.check(decoded.uid);
+    res.setHeader('RateLimit-Limit', String(uidRate.limit));
+    res.setHeader('RateLimit-Remaining', String(uidRate.remaining));
     if (!uidRate.allowed) {
       res.setHeader('Retry-After', String(uidRate.retryAfterSeconds));
       return res.status(429).json({
